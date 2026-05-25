@@ -227,6 +227,60 @@ void display_toggleNightOverride() {
 }
 
 bool display_isNightOverrideActive() { return s_ovrActive; }
+
+void display_setNightOverride(int mode) {
+  // Compute current natural state
+  struct tm ti;
+  time_t now = time(nullptr);
+  localtime_r(&now, &ti);
+  bool validTime = (ti.tm_year >= 124);
+  bool natural = validTime && isNightTime(ti.tm_hour, ti.tm_min);
+
+  bool newActive;
+  bool newNight = s_ovrNight;
+  if (mode < 0) {
+    newActive = false;
+  } else {
+    newActive = true;
+    newNight = (mode != 0);
+  }
+
+  // Skip no-op writes to avoid persisting on every MQTT keep-alive.
+  if (newActive == s_ovrActive &&
+      (!newActive || newNight == s_ovrNight)) {
+    return;
+  }
+
+  s_ovrActive = newActive;
+  if (s_ovrActive) {
+    s_ovrNight = newNight;
+    s_ovrNaturalAtSet = natural;
+  }
+  s_lastNight = -1;
+  s_lastClockStr[0] = '\0';
+
+  prefs_putBool("ovrAct", s_ovrActive);
+  prefs_putBool("ovrNgt", s_ovrNight);
+  prefs_putBool("ovrNat", s_ovrNaturalAtSet);
+}
+
+bool display_isNightNow() {
+  struct tm ti;
+  time_t now = time(nullptr);
+  localtime_r(&now, &ti);
+  bool validTime = (ti.tm_year >= 124);
+  bool natural = validTime && isNightTime(ti.tm_hour, ti.tm_min);
+  if (s_ovrActive && natural != s_ovrNaturalAtSet) {
+    // Will clear on next refresh; report the natural state.
+    return natural;
+  }
+  return s_ovrActive ? s_ovrNight : natural;
+}
+
+int display_getNightOverrideMode() {
+  if (!s_ovrActive) return -1;
+  return s_ovrNight ? 1 : 0;
+}
 bool     display_getEcoMode() { return s_ecoMode; }
 void     display_setEcoMode(bool on) { s_ecoMode = on; }
 uint8_t  display_getDimLevel() { return s_dimLevel; }

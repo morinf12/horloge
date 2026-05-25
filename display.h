@@ -27,6 +27,14 @@ bool     display_getItalic();
 void     display_setItalic(bool on);
 void     display_toggleNightOverride();
 bool     display_isNightOverrideActive();
+// Explicitly set day/night override: mode -1 = auto (clear override),
+// 0 = force day, 1 = force night. Override still auto-clears at the next
+// natural day/night transition, matching the button behavior.
+void     display_setNightOverride(int mode);
+// Current override mode: -1 = auto, 0 = force day, 1 = force night.
+int      display_getNightOverrideMode();
+// Returns current effective night state (true=night, false=day).
+bool     display_isNightNow();
 bool     display_getEcoMode();
 void     display_setEcoMode(bool on);
 uint8_t  display_getDimLevel();

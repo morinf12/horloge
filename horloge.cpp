@@ -13,6 +13,7 @@
 #include "battery.h"
 #include "weather.h"
 #include "prefs_cache.h"
+#include "mqtt.h"
 #include <WiFi.h>
 #include <Preferences.h>
 
@@ -56,6 +57,7 @@ void setup() {
   weather_begin();
 
   webui_begin();
+  mqtt_begin();
 
   // Show IP address on boot screen
   IPAddress ip = (WiFi.getMode() == WIFI_AP) ? WiFi.softAPIP() : WiFi.localIP();
@@ -70,6 +72,7 @@ void setup() {
 void loop() {
   webui_loop();
   prefs_loop();
+  mqtt_loop();
 
   Button btn = buttons_poll();
   if (btn != BTN_NONE) {

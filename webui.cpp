@@ -5,6 +5,7 @@
 #include "font_data.h"
 #include "battery.h"
 #include "weather.h"
+#include "mqtt.h"
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <WebServer.h>
@@ -171,6 +172,58 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(
     <button class="primary" onclick="saveWeather()">Enregistrer</button>
   </section>
 
+  <section class="card">
+    <h2>MQTT (mode jour/nuit)</h2>
+    <div class="row">
+      <label>Activer</label>
+      <input id="mqEn" type="checkbox">
+    </div>
+    <div class="row">
+      <label>H&#244;te</label>
+      <input id="mqHost" type="text" placeholder="192.168.1.10" autocomplete="off">
+    </div>
+    <div class="row">
+      <label>Port</label>
+      <input id="mqPort" type="number" min="1" max="65535" value="1883">
+    </div>
+    <div class="row">
+      <label>Utilisateur</label>
+      <input id="mqUser" type="text" autocomplete="off">
+    </div>
+    <div class="row">
+      <label>Mot de passe</label>
+      <input id="mqPass" type="password" autocomplete="off">
+    </div>
+    <div class="row">
+      <label>Client ID</label>
+      <input id="mqCid" type="text" placeholder="horloge-xxxx" autocomplete="off">
+    </div>
+    <div class="row">
+      <label>Topic commande</label>
+      <input id="mqCmd" type="text" placeholder="horloge/mode/set" autocomplete="off">
+    </div>
+    <div class="row">
+      <label>Topic &#233;tat</label>
+      <input id="mqState" type="text" placeholder="horloge/mode" autocomplete="off">
+    </div>
+    <div class="row">
+      <label>D&#233;couverte HA</label>
+      <input id="mqDisc" type="checkbox">
+    </div>
+    <div class="row">
+      <label>Pr&#233;fixe d&#233;couverte</label>
+      <input id="mqDpfx" type="text" placeholder="homeassistant" autocomplete="off">
+    </div>
+    <div id="mqStatus" style="font-size:13px;color:#9fb3d1;margin:8px 0"></div>
+    <button class="primary" onclick="saveMqtt()">Enregistrer</button>
+    <div style="font-size:12px;color:#7280a0;margin-top:8px">
+      Payload&nbsp;: <code>day</code> / <code>night</code> / <code>auto</code>
+      (aussi <code>ON</code>/<code>OFF</code>, <code>0</code>/<code>1</code>).<br>
+      D&#233;couverte&nbsp;: cr&#233;e dans Home Assistant un select
+      <i>Mode</i> et un binary_sensor <i>Mode nuit</i>.
+    </div>
+  </section>
+
   <footer>
     <div style="margin-bottom:8px;color:#9fb3d1;font-size:13px" id="fwver"></div>
     <a href="/wifi">Configuration Wi-Fi</a> &nbsp;|&nbsp;
@@ -332,6 +385,54 @@ function saveWeather() {
   });
 }
 loadWeather();
+
+// MQTT config
+var _mqLoaded = false;
+function applyMqttStatus(d) {
+  var st = d.connected ? '<span class="ok">connect\u00e9</span>' :
+    (d.enabled ? ('<span class="err">d\u00e9connect\u00e9</span> '+(d.err||'')) : 'd\u00e9sactiv\u00e9');
+  document.getElementById('mqStatus').innerHTML = 'Statut\u00a0: '+st;
+}
+function loadMqtt() {
+  fetch('/api/mqtt').then(r=>r.json()).then(d=>{
+    if (!_mqLoaded) {
+      document.getElementById('mqEn').checked = !!d.enabled;
+      document.getElementById('mqHost').value = d.host||'';
+      document.getElementById('mqPort').value = d.port||1883;
+      document.getElementById('mqUser').value = d.user||'';
+      document.getElementById('mqPass').value = d.pass||'';
+      document.getElementById('mqCid').value = d.cid||'';
+      document.getElementById('mqCmd').value = d.cmd||'';
+      document.getElementById('mqState').value = d.state||'';
+      document.getElementById('mqDisc').checked = !!d.disc;
+      document.getElementById('mqDpfx').value = d.dpfx||'';
+      _mqLoaded = true;
+    }
+    applyMqttStatus(d);
+  }).catch(()=>{});
+}
+function refreshMqttStatus() {
+  fetch('/api/mqtt').then(r=>r.json()).then(applyMqttStatus).catch(()=>{});
+}
+function saveMqtt() {
+  const fd = new URLSearchParams();
+  fd.append('enabled', document.getElementById('mqEn').checked ? '1' : '0');
+  fd.append('host',  document.getElementById('mqHost').value.trim());
+  fd.append('port',  document.getElementById('mqPort').value || '1883');
+  fd.append('user',  document.getElementById('mqUser').value);
+  fd.append('pass',  document.getElementById('mqPass').value);
+  fd.append('cid',   document.getElementById('mqCid').value.trim());
+  fd.append('cmd',   document.getElementById('mqCmd').value.trim());
+  fd.append('state', document.getElementById('mqState').value.trim());
+  fd.append('disc',  document.getElementById('mqDisc').checked ? '1' : '0');
+  fd.append('dpfx',  document.getElementById('mqDpfx').value.trim());
+  fetch('/api/mqtt', { method:'POST', body: fd }).then(()=>{
+    alert('Enregistr\u00e9\u00a0!');
+    setTimeout(refreshMqttStatus, 1500);
+  });
+}
+loadMqtt();
+setInterval(refreshMqttStatus, 5000);
 
 // Firmware version
 fetch('/api/version').then(r=>r.json()).then(d=>{
@@ -1034,6 +1135,50 @@ static void hWeather() {
   s_server.send(200, "application/json", j);
 }
 
+// ---------------- MQTT config handler ----------------------------------------
+static String jsonEscape(const String& s);  // forward decl (defined below)
+static void hMqtt() {
+  if (s_server.method() == HTTP_POST) {
+    MqttConfig c;
+    mqtt_getConfig(c);
+    if (s_server.hasArg("enabled")) c.enabled = (s_server.arg("enabled") == "1");
+    if (s_server.hasArg("host"))    c.host = s_server.arg("host");
+    if (s_server.hasArg("port"))    c.port = (uint16_t)s_server.arg("port").toInt();
+    if (s_server.hasArg("user"))    c.user = s_server.arg("user");
+    if (s_server.hasArg("pass"))    c.pass = s_server.arg("pass");
+    if (s_server.hasArg("cid"))     c.clientId = s_server.arg("cid");
+    if (s_server.hasArg("cmd"))     c.cmdTopic = s_server.arg("cmd");
+    if (s_server.hasArg("state"))   c.stateTopic = s_server.arg("state");
+    if (s_server.hasArg("disc"))    c.discovery = (s_server.arg("disc") == "1");
+    if (s_server.hasArg("dpfx"))    c.discoveryPrefix = s_server.arg("dpfx");
+    c.host.trim(); c.user.trim(); c.clientId.trim();
+    c.cmdTopic.trim(); c.stateTopic.trim();
+    c.discoveryPrefix.trim();
+    if (c.port == 0) c.port = 1883;
+    if (c.discoveryPrefix.length() == 0) c.discoveryPrefix = "homeassistant";
+    mqtt_setConfig(c);
+    s_server.send(200, "application/json", "{\"ok\":true}");
+    return;
+  }
+  MqttConfig c;
+  mqtt_getConfig(c);
+  String j = "{";
+  j += "\"enabled\":"; j += c.enabled ? "true" : "false";
+  j += ",\"host\":\""  + jsonEscape(c.host) + "\"";
+  j += ",\"port\":"    + String(c.port);
+  j += ",\"user\":\""  + jsonEscape(c.user) + "\"";
+  j += ",\"pass\":\""  + jsonEscape(c.pass) + "\"";
+  j += ",\"cid\":\""   + jsonEscape(c.clientId) + "\"";
+  j += ",\"cmd\":\""   + jsonEscape(c.cmdTopic) + "\"";
+  j += ",\"state\":\"" + jsonEscape(c.stateTopic) + "\"";
+  j += ",\"disc\":";   j += c.discovery ? "true" : "false";
+  j += ",\"dpfx\":\""  + jsonEscape(c.discoveryPrefix) + "\"";
+  j += ",\"connected\":"; j += mqtt_isConnected() ? "true" : "false";
+  j += ",\"err\":\""   + jsonEscape(String(mqtt_lastError())) + "\"";
+  j += "}";
+  s_server.send(200, "application/json", j);
+}
+
 // ---------------- Wi-Fi config / captive portal ------------------------------
 static void hWifiPage() { s_server.send_P(200, "text/html", WIFI_HTML); }
 
@@ -1316,6 +1461,8 @@ void webui_begin() {
   s_server.on("/api/display", HTTP_GET,  hDisplay);
   s_server.on("/api/weather", HTTP_GET,  hWeather);
   s_server.on("/api/weather", HTTP_POST, hWeather);
+  s_server.on("/api/mqtt",    HTTP_GET,  hMqtt);
+  s_server.on("/api/mqtt",    HTTP_POST, hMqtt);
 
   s_server.on("/wifi",            HTTP_GET,  hWifiPage);
   s_server.on("/api/wifi/status", HTTP_GET,  hWifiStatus);
