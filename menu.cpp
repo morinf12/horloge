@@ -5,6 +5,7 @@
 #include "prefs_cache.h"
 #include <Adafruit_ST7789.h>
 #include <WiFi.h>
+#include "webui.h"
 
 // ---- Layout constants --------------------------------------------------------
 static const int16_t MENU_X  = 10;
@@ -398,6 +399,7 @@ static void adjustValue(int8_t dir) {
         prefs.end();
         if (ssid.length()) {
           WiFi.mode(WIFI_STA);
+          webui_applyStaticIp();
           WiFi.begin(ssid.c_str(), pass.length() ? pass.c_str() : nullptr);
         } else {
           WiFi.mode(WIFI_AP);

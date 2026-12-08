@@ -511,6 +511,28 @@ static const char WIFI_HTML[] PROGMEM = R"HTML(
   </section>
 
   <section class="card">
+    <h2>Adresse IP</h2>
+    <select id="ipmode" onchange="ipModeChanged()">
+      <option value="dhcp">Automatique (DHCP)</option>
+      <option value="static">Statique</option>
+    </select>
+    <div id="ipfields" style="display:none">
+      <small>Adresse IP</small>
+      <input id="ip_addr" type="text" placeholder="192.168.1.50" autocomplete="off" inputmode="decimal">
+      <small>Passerelle</small>
+      <input id="ip_gw"   type="text" placeholder="192.168.1.1" autocomplete="off" inputmode="decimal">
+      <small>Masque de sous-r&#233;seau</small>
+      <input id="ip_mask" type="text" placeholder="255.255.255.0" autocomplete="off" inputmode="decimal">
+      <small>DNS primaire (vide = passerelle)</small>
+      <input id="ip_dns1" type="text" placeholder="192.168.1.1" autocomplete="off" inputmode="decimal">
+      <small>DNS secondaire (optionnel)</small>
+      <input id="ip_dns2" type="text" placeholder="8.8.8.8" autocomplete="off" inputmode="decimal">
+    </div>
+    <button onclick="saveIp(true)">Enregistrer l'adresse IP</button>
+    <div id="ipmsg"></div>
+  </section>
+
+  <section class="card">
     <h2>Nom d'h&#244;te</h2>
     <input id="hname" type="text" placeholder="horloge" maxlength="32" autocomplete="off">
     <button onclick="saveHostname()">Enregistrer le nom</button>
@@ -539,7 +561,7 @@ async function refresh() {
     let html = `<div>Mode : <b>${s.mode}</b></div>`;
     if (s.mode === 'STA') {
       html += `<div>SSID\u00a0: <b>${s.ssid||''}</b></div>`;
-      html += `<div>IP\u00a0: <b>${s.ip||''}</b></div>`;
+      html += `<div>IP\u00a0: <b>${s.ip||''}</b> <small>(${s.ip_static?'statique':'DHCP'})</small></div>`;
       html += `<div>RSSI\u00a0: <b>${s.rssi} dBm</b></div>`;
     } else {
       html += `<div>AP SSID\u00a0: <b>${s.ap_ssid}</b></div>`;
@@ -579,6 +601,9 @@ async function save() {
   const pass = document.getElementById('pass').value;
   const msg  = document.getElementById('msg');
   if (!ssid) { msg.innerHTML = '<span class="err">SSID requis</span>'; return; }
+  if (!(await saveIp(false))) {
+    msg.innerHTML = '<span class="err">Param\u00e8tres IP invalides (voir Adresse IP)</span>'; return;
+  }
   msg.innerHTML = '<small>enregistrement et red\u00e9marrage en mode STA...</small>';
   const fd = new URLSearchParams();
   fd.append('ssid', ssid);
@@ -598,6 +623,44 @@ async function reboot() {
   document.getElementById('rmsg').innerHTML = '<span class="ok">Red\u00e9marrage en cours...</span>';
   try { await fetch('/api/reboot', { method:'POST' }); } catch(e){}
 }
+
+const IP_KEYS = ['ip_addr','ip_gw','ip_mask','ip_dns1','ip_dns2'];
+function ipModeChanged() {
+  document.getElementById('ipfields').style.display =
+    document.getElementById('ipmode').value === 'static' ? '' : 'none';
+}
+function validIp(v) {
+  const p = v.split('.');
+  return p.length === 4 && p.every(x => /^\d{1,3}$/.test(x) && +x <= 255);
+}
+async function saveIp(showMsg) {
+  const m = document.getElementById('ipmsg');
+  const fd = new URLSearchParams();
+  const isStatic = document.getElementById('ipmode').value === 'static';
+  fd.append('static', isStatic ? '1' : '0');
+  if (isStatic) {
+    for (const k of IP_KEYS) {
+      const v = document.getElementById(k).value.trim();
+      const optional = (k === 'ip_dns1' || k === 'ip_dns2');
+      if ((v || !optional) && !validIp(v)) {
+        m.innerHTML = '<span class="err">Adresse invalide\u00a0: ' + (v || '(vide)') + '</span>';
+        return false;
+      }
+      fd.append(k, v);
+    }
+  }
+  try {
+    const r = await fetch('/api/wifi/ip', { method:'POST', body: fd });
+    if (!r.ok) { m.innerHTML = '<span class="err">' + (await r.text()) + '</span>'; return false; }
+  } catch(e) { m.innerHTML = '<span class="err">Erreur</span>'; return false; }
+  if (showMsg) m.innerHTML = '<span class="ok">Enregistr\u00e9 (actif au red\u00e9marrage)</span>';
+  return true;
+}
+fetch('/api/wifi/ip').then(r=>r.json()).then(d=>{
+  document.getElementById('ipmode').value = d.static ? 'static' : 'dhcp';
+  for (const k of IP_KEYS) document.getElementById(k).value = d[k]||'';
+  ipModeChanged();
+}).catch(()=>{});
 
 refresh();
 scan();
@@ -1194,6 +1257,7 @@ static void hWifiStatus() {
     j += "\"mode\":\"STA\",";
     j += "\"ssid\":\"" + WiFi.SSID() + "\",";
     j += "\"ip\":\""   + WiFi.localIP().toString() + "\",";
+    j += "\"ip_static\":"; j += s_prefs.getBool("ip_static", false) ? "true," : "false,";
     j += "\"rssi\":"   + String(WiFi.RSSI());
   }
   j += "}";
@@ -1249,6 +1313,13 @@ static void hWifiReset() {
   // Erase WiFi credentials and commit immediately.
   prefs_remove("ssid");
   prefs_remove("pass");
+  // Static IP is tied to the forgotten network: fall back to DHCP.
+  prefs_remove("ip_static");
+  prefs_remove("ip_addr");
+  prefs_remove("ip_gw");
+  prefs_remove("ip_mask");
+  prefs_remove("ip_dns1");
+  prefs_remove("ip_dns2");
   prefs_flush();
   s_server.send(200, "application/json", "{\"ok\":true}");
   delay(500);
@@ -1275,6 +1346,98 @@ static void hWifiHostname() {
     WiFi.setHostname(h.c_str());
     s_server.send(200, "application/json", "{\"ok\":true}");
   }
+}
+
+// Static IP settings ("ip_static" + "ip_addr"/"ip_gw"/"ip_mask"/"ip_dns1"/"ip_dns2"
+// strings in the "wifi" namespace). Applied at the next STA connection.
+static const char* const IP_KEYS[] = { "ip_addr", "ip_gw", "ip_mask", "ip_dns1", "ip_dns2" };
+
+static bool isValidMask(const IPAddress& m) {
+  uint32_t v = ((uint32_t)m[0] << 24) | ((uint32_t)m[1] << 16) | ((uint32_t)m[2] << 8) | m[3];
+  if (v == 0) return false;
+  uint32_t inv = ~v;
+  return (inv & (inv + 1)) == 0;   // contiguous ones followed by zeros
+}
+
+static void hWifiIp() {
+  if (s_server.method() == HTTP_GET) {
+    // Short-lived handle, same reason as in hVersion().
+    Preferences p;
+    p.begin("wifi", true);
+    String j = "{\"static\":";
+    j += p.getBool("ip_static", false) ? "true" : "false";
+    for (const char* k : IP_KEYS) {
+      j += ",\""; j += k; j += "\":\"" + jsonEscape(p.getString(k, "")) + "\"";
+    }
+    p.end();
+    j += "}";
+    s_server.send(200, "application/json", j);
+    return;
+  }
+  bool st = s_server.arg("static") == "1";
+  if (!st) {
+    // Back to DHCP. Keep the last static values so the form stays pre-filled.
+    prefs_putBool("ip_static", false);
+    prefs_flush();
+    s_server.send(200, "application/json", "{\"ok\":true}");
+    return;
+  }
+  IPAddress ip, gw, mask, d1, d2;
+  String sIp   = s_server.arg("ip_addr"); sIp.trim();
+  String sGw   = s_server.arg("ip_gw");   sGw.trim();
+  String sMask = s_server.arg("ip_mask"); sMask.trim();
+  String sD1   = s_server.arg("ip_dns1"); sD1.trim();
+  String sD2   = s_server.arg("ip_dns2"); sD2.trim();
+  if (!ip.fromString(sIp))     { s_server.send(400, "text/plain", "Adresse IP invalide"); return; }
+  if (!gw.fromString(sGw))     { s_server.send(400, "text/plain", "Passerelle invalide"); return; }
+  if (!mask.fromString(sMask) || !isValidMask(mask)) { s_server.send(400, "text/plain", "Masque invalide"); return; }
+  if (sD1.length() && !d1.fromString(sD1)) { s_server.send(400, "text/plain", "DNS primaire invalide"); return; }
+  if (sD2.length() && !d2.fromString(sD2)) { s_server.send(400, "text/plain", "DNS secondaire invalide"); return; }
+  if ((uint32_t)ip == 0 || (((uint32_t)ip ^ (uint32_t)gw) & (uint32_t)mask) != 0) {
+    s_server.send(400, "text/plain", "La passerelle n'est pas dans le m\u00eame sous-r\u00e9seau");
+    return;
+  }
+  // Settings are committed immediately, like the WiFi credentials.
+  prefs_putString("ip_addr", sIp.c_str());
+  prefs_putString("ip_gw",   sGw.c_str());
+  prefs_putString("ip_mask", sMask.c_str());
+  prefs_putString("ip_dns1", sD1.c_str());
+  prefs_putString("ip_dns2", sD2.c_str());
+  prefs_putBool("ip_static", true);
+  prefs_flush();
+  s_server.send(200, "application/json", "{\"ok\":true}");
+}
+
+// Apply the saved static IP (if enabled) to the STA interface. Must be called
+// after WiFi.mode(WIFI_STA) and before WiFi.begin(). Returns true if a static
+// configuration was applied, false when DHCP is used.
+bool webui_applyStaticIp() {
+  Preferences p;
+  if (!p.begin("wifi", true)) return false;
+  bool st = p.getBool("ip_static", false);
+  IPAddress ip, gw, mask, d1, d2;
+  bool ok = st
+         && ip.fromString(p.getString("ip_addr", ""))
+         && gw.fromString(p.getString("ip_gw", ""))
+         && mask.fromString(p.getString("ip_mask", ""));
+  if (ok) {
+    if (!d1.fromString(p.getString("ip_dns1", ""))) d1 = gw;   // default DNS = gateway
+    if (!d2.fromString(p.getString("ip_dns2", ""))) d2 = IPAddress((uint32_t)0);
+  }
+  p.end();
+  if (!ok) {
+    // DHCP: clear any static config left from earlier in this session.
+    WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+    return false;
+  }
+  if (!WiFi.config(ip, gw, mask, d1, d2)) {
+    Serial.println(F("[WiFi] static IP config failed, using DHCP"));
+    return false;
+  }
+  Serial.printf("[WiFi] static IP %s gw %s mask %s dns %s\n",
+                ip.toString().c_str(), gw.toString().c_str(),
+                mask.toString().c_str(), d1.toString().c_str());
+  return true;
 }
 
 // ---------------- Debug handlers ---------------------------------------------
@@ -1370,6 +1533,7 @@ static bool tryStation(const String& ssid, const String& pass) {
   Serial.printf("[WiFi] STA -> %s\n", ssid.c_str());
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  webui_applyStaticIp();
   WiFi.begin(ssid.c_str(), pass.length() ? pass.c_str() : (const char*)nullptr);
   uint32_t t0 = millis();
   while (millis() - t0 < 15000) {
@@ -1471,6 +1635,8 @@ void webui_begin() {
   s_server.on("/api/wifi/reset",  HTTP_POST, hWifiReset);
   s_server.on("/api/wifi/hostname", HTTP_GET,  hWifiHostname);
   s_server.on("/api/wifi/hostname", HTTP_POST, hWifiHostname);
+  s_server.on("/api/wifi/ip",     HTTP_GET,  hWifiIp);
+  s_server.on("/api/wifi/ip",     HTTP_POST, hWifiIp);
   s_server.on("/api/reboot",      HTTP_POST, hReboot);
 
   s_server.on("/debug",             HTTP_GET,  hDebugPage);
