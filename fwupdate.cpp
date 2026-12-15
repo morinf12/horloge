@@ -32,6 +32,7 @@ static volatile uint8_t s_progress = 0;
 static volatile bool    s_busy     = false;
 static char     s_latest[24]  = "";
 static char     s_binUrl[256] = "";
+static String   s_dlUrl;          // final (redirected) asset URL, ~900 chars
 static char     s_msg[40]     = "";
 static uint32_t s_doneAt      = 0;
 static bool     s_rebootToInstall = false;   // Installer pressed: reboot first
@@ -152,51 +153,76 @@ static void doCheck() {
 }
 
 // ---- Download + flash ----------------------------------------------------------
-static void doInstall() {
-  // GitHub asset URLs redirect to another host: follow by hand so each hop
-  // gets a fresh connection.
-  // A fresh heap-allocated TLS client per hop: the previous session's
-  // mbedTLS buffers are fully released (delete) before the next handshake.
-  String url = s_binUrl;
-  std::unique_ptr<WiFiClientSecure> client;
+// Resolve the release asset's redirect from the running clock (github.com,
+// ECDSA, works), so the boot-time install needs one single TLS connection to
+// the file host. The signed URL stays valid about an hour.
+static void doResolve() {
+  std::unique_ptr<WiFiClientSecure> client(new (std::nothrow) WiFiClientSecure);
+  if (!client) { failCode("Lien mem", lastLargestKb()); return; }
+  client->setInsecure();
   HTTPClient http;
-  int code = 0;
-  bool redirected = false;
-  for (int hop = 0; hop < 5; hop++) {
-    client.reset();   // frees the previous hop's TLS context first
-    crumb(10 + hop * 10);                 // 10, 20...: hop N connecting
-    Serial.printf("[FWUPD] hop %d heap=%u largest=%u url_len=%u\n", hop,
-                  ESP.getFreeHeap(),
-                  heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-                  url.length());
-    client.reset(new (std::nothrow) WiFiClientSecure);
-    if (!client) { failCode("DL mem", lastLargestKb()); return; }
-    client->setInsecure();
-    http.useHTTP10(true);
-    http.setTimeout(15000);
-    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-    if (!http.begin(*client, url)) { fail("URL firmware invalide"); return; }
-    http.setUserAgent("horloge-esp32");
-    const char* keys[] = { "Location" };
-    http.collectHeaders(keys, 1);
-    code = http.GET();
-    crumb(11 + hop * 10);                 // 11, 21...: hop N answered
-    Serial.printf("[FWUPD] hop %d code=%d\n", hop, code);
-    redirected = (code == 301 || code == 302 || code == 303 || code == 307 || code == 308);
-    if (redirected) {
-      url = http.header("Location");
-      http.end();
-      client->stop();
-      if (!url.length()) { fail("Redirection vide"); return; }
-      continue;
-    }
-    break;
+  http.useHTTP10(true);
+  http.setTimeout(15000);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  crumb(10);
+  if (!http.begin(*client, s_binUrl)) { fail("URL firmware invalide"); return; }
+  http.setUserAgent("horloge-esp32");
+  const char* keys[] = { "Location" };
+  http.collectHeaders(keys, 1);
+  int code = http.GET();
+  crumb(11);
+  Serial.printf("[FWUPD] resolve code=%d\n", code);
+  if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+    s_dlUrl = http.header("Location");
+  } else if (code == 200) {
+    s_dlUrl = s_binUrl;
+  } else {
+    http.end();
+    if (code < 0) {
+      char m[40];
+      snprintf(m, sizeof(m), "Lien %d (%uko)", code, lastLargestKb());
+      fail(m);
+    } else failCode("Lien code", code);
+    return;
   }
+  http.end();
+  client->stop();
+  if (!s_dlUrl.length()) { fail("Redirection vide"); return; }
+  Serial.printf("[FWUPD] final url len=%u\n", s_dlUrl.length());
+  prefs_putString("fw_url", s_dlUrl.c_str());
+  prefs_putString("fw_tag", s_latest);
+  prefs_flush();
+  s_crumb.magic = 0;   // resolve went fine: no crash to report
+  setMsg("Redemarrage...");
+  s_doneAt = millis();
+  s_rebootToInstall = true;   // fwupdate_loop() reboots
+}
+
+// Boot-time download + flash: one TLS connection to the pre-resolved URL.
+// Breadcrumb stages 20/21 = connecting / answered (same meaning as the old
+// second hop, so results stay comparable).
+static void doInstall() {
+  std::unique_ptr<WiFiClientSecure> client(new (std::nothrow) WiFiClientSecure);
+  if (!client) { failCode("DL mem", lastLargestKb()); return; }
+  client->setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(15000);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  Serial.printf("[FWUPD] dl heap=%u largest=%u url_len=%u\n", ESP.getFreeHeap(),
+                heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), s_dlUrl.length());
+  crumb(20);
+  if (!http.begin(*client, s_dlUrl)) { fail("URL firmware invalide"); return; }
+  http.setUserAgent("horloge-esp32");
+  int code = http.GET();
+  crumb(21);
+  Serial.printf("[FWUPD] dl code=%d\n", code);
   if (code != 200) {
     http.end();
-    if (redirected) failCode("DL redir", code);
+    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+      failCode("DL redir", code);
+    else if (code == 403) fail("Lien expire");
     else if (code < 0) {
-      // Negative = connection/TLS failure: show the largest free block too.
       char m[40];
       snprintf(m, sizeof(m), "DL code %d (%uko)", code, lastLargestKb());
       fail(m);
@@ -251,17 +277,17 @@ static void doInstall() {
   Serial.printf("[FWUPD] flashed %d bytes\n", written);
 }
 
+// Task modes: 0 = check, 1 = boot install, 2 = resolve the download URL.
 static void fwTask(void* arg) {
-  bool install = (arg != nullptr);
-  Serial.printf("[FWUPD] task start (%s), heap=%u\n",
-                install ? "install" : "check", ESP.getFreeHeap());
-  if (install) doInstall(); else doCheck();
+  int mode = (int)(intptr_t)arg;
+  Serial.printf("[FWUPD] task start (mode %d), heap=%u\n", mode, ESP.getFreeHeap());
+  if (mode == 1) doInstall(); else if (mode == 2) doResolve(); else doCheck();
   Serial.printf("[FWUPD] task end, stack left=%u\n", uxTaskGetStackHighWaterMark(nullptr));
   s_busy = false;
   vTaskDelete(nullptr);
 }
 
-static bool startTask(bool install) {
+static bool startTask(int mode) {
   if (s_busy) return false;
   if (!wifiReady()) { fail("WiFi non connecte"); return false; }
   // The clock canvases (~68 KB) are only needed outside the menu, and the
@@ -283,10 +309,10 @@ static bool startTask(bool install) {
   if (s_bootStack) {
     // ESP-IDF FreeRTOS: stack depth in bytes.
     if (xTaskCreateStatic(fwTask, "fwupd", BOOT_TASK_STACK,
-                          install ? (void*)1 : nullptr, 1,
+                          (void*)(intptr_t)mode, 1,
                           (StackType_t*)s_bootStack, &s_bootTcb) != nullptr)
       return true;
-  } else if (xTaskCreate(fwTask, "fwupd", TASK_STACK, install ? (void*)1 : nullptr,
+  } else if (xTaskCreate(fwTask, "fwupd", TASK_STACK, (void*)(intptr_t)mode,
                          1, nullptr) == pdPASS) {
     return true;
   }
@@ -305,7 +331,7 @@ void fwupdate_check() {
   if (s_busy || s_state == FW_DONE) return;
   s_state = FW_CHECKING;
   setMsg("Verification...");
-  startTask(false);
+  startTask(0);
 }
 
 // The heap is too fragmented after the clock has run for a while (largest
@@ -314,15 +340,11 @@ void fwupdate_check() {
 // a clean heap, before the clock canvases and MQTT allocate.
 void fwupdate_install() {
   if (s_busy || s_state != FW_AVAILABLE || s_rebootToInstall) return;
-  prefs_putString("fw_url", s_binUrl);
-  prefs_putString("fw_tag", s_latest);
-  prefs_flush();
   s_progress = 0;
   s_state = FW_DOWNLOADING;
-  setMsg("Redemarrage...");
-  s_doneAt = millis();
-  s_rebootToInstall = true;
-  Serial.printf("[FWUPD] install %s queued, rebooting\n", s_latest);
+  setMsg("Preparation...");
+  Serial.printf("[FWUPD] install %s: resolving download URL\n", s_latest);
+  startTask(2);   // doResolve() stores the final URL, then we reboot
 }
 
 static void bootScreen(const char* line1, const char* line2) {
@@ -394,8 +416,7 @@ void fwupdate_bootInstall() {
   prefs_remove("fw_tag");
   prefs_flush();
 
-  strncpy(s_binUrl, url.c_str(), sizeof(s_binUrl) - 1);
-  s_binUrl[sizeof(s_binUrl) - 1] = '\0';
+  s_dlUrl = url;
   strncpy(s_latest, tag.c_str(), sizeof(s_latest) - 1);
   s_latest[sizeof(s_latest) - 1] = '\0';
   Serial.printf("[FWUPD] boot install %s\n", s_latest);
@@ -408,7 +429,7 @@ void fwupdate_bootInstall() {
   s_state = FW_DOWNLOADING;
   setMsg("Telechargement...");
   bootScreen("Connexion...", nullptr);
-  if (!startTask(true)) {
+  if (!startTask(1)) {
     releaseBootStack();
     bootScreen(s_msg, nullptr);
     delay(3000);
