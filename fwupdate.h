@@ -23,4 +23,5 @@ FwState     fwupdate_state();
 uint8_t     fwupdate_progress();  // 0..100 while downloading
 const char* fwupdate_latest();    // latest tag, "" if unknown
 const char* fwupdate_message();   // short French status / error text
+const char* fwupdate_debug();     // last install crash breadcrumb, "" if none
 const char* fwupdate_installed(); // FW_RELEASE

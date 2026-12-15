@@ -36,6 +36,22 @@ static char     s_msg[40]     = "";
 static uint32_t s_doneAt      = 0;
 static bool     s_rebootToInstall = false;   // Installer pressed: reboot first
 
+// Crash breadcrumb: survives a panic / software reset (not a power cut), so
+// after an install that resets the clock we can see where it died without a
+// serial cable. Shown in the menu message and in /api/version (fw_dbg).
+struct FwCrumb { uint32_t magic; uint8_t stage; uint32_t bytes; uint32_t heap; uint32_t largest; };
+static const uint32_t CRUMB_MAGIC = 0xF1A5C0DE;
+RTC_NOINIT_ATTR static FwCrumb s_crumb;
+static char s_dbg[48] = "";
+
+static void crumb(uint8_t stage, uint32_t bytes = 0) {
+  s_crumb.magic   = CRUMB_MAGIC;
+  s_crumb.stage   = stage;
+  s_crumb.bytes   = bytes;
+  s_crumb.heap    = ESP.getFreeHeap();
+  s_crumb.largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+}
+
 static void setMsg(const char* m) {
   strncpy(s_msg, m, sizeof(s_msg) - 1);
   s_msg[sizeof(s_msg) - 1] = '\0';
@@ -140,6 +156,7 @@ static void doInstall() {
   bool redirected = false;
   for (int hop = 0; hop < 5; hop++) {
     client.reset();   // frees the previous hop's TLS context first
+    crumb(10 + hop * 10);                 // 10, 20...: hop N connecting
     Serial.printf("[FWUPD] hop %d heap=%u largest=%u url_len=%u\n", hop,
                   ESP.getFreeHeap(),
                   heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
@@ -155,6 +172,7 @@ static void doInstall() {
     const char* keys[] = { "Location" };
     http.collectHeaders(keys, 1);
     code = http.GET();
+    crumb(11 + hop * 10);                 // 11, 21...: hop N answered
     Serial.printf("[FWUPD] hop %d code=%d\n", hop, code);
     redirected = (code == 301 || code == 302 || code == 303 || code == 307 || code == 308);
     if (redirected) {
@@ -186,6 +204,7 @@ static void doInstall() {
     return;
   }
 
+  crumb(80);                              // flash partition opened
   WiFiClient* stream = http.getStreamPtr();
   static uint8_t buf[2048];
   int written = 0;
@@ -198,6 +217,8 @@ static void doInstall() {
       written += n;
       s_progress = (uint8_t)((uint64_t)written * 100 / len);
       lastData = millis();
+      crumb(81, written);                   // writing
+      vTaskDelay(1);   // let the idle task run (task watchdog) on this single core
     } else {
       if (!stream->connected() || millis() - lastData > 20000) break;
       vTaskDelay(pdMS_TO_TICKS(5));
@@ -214,6 +235,7 @@ static void doInstall() {
     fail(Update.errorString());
     return;
   }
+  crumb(90, written);                     // flashed OK
   s_progress = 100;
   setMsg("Redemarrage...");
   s_doneAt = millis();
@@ -303,7 +325,24 @@ static void bootScreen(const char* line1, const char* line2) {
   }
 }
 
+// Call once early in setup(): report where a previous install died, if it did.
+static void readCrumb() {
+  if (s_crumb.magic != CRUMB_MAGIC) return;
+  snprintf(s_dbg, sizeof(s_dbg), "stage=%u bytes=%u heap=%u largest=%u",
+           s_crumb.stage, (unsigned)s_crumb.bytes, (unsigned)s_crumb.heap,
+           (unsigned)s_crumb.largest);
+  Serial.printf("[FWUPD] previous install crumb: %s\n", s_dbg);
+  if (s_crumb.stage != 90) {
+    char m[40];
+    snprintf(m, sizeof(m), "Plante etape %u", s_crumb.stage);
+    setMsg(m);
+    s_state = FW_ERROR;
+  }
+  s_crumb.magic = 0;   // report once
+}
+
 void fwupdate_bootInstall() {
+  readCrumb();
   String url, tag;
   {
     Preferences p;
@@ -371,4 +410,5 @@ FwState     fwupdate_state()     { return s_state; }
 uint8_t     fwupdate_progress()  { return s_progress; }
 const char* fwupdate_latest()    { return s_latest; }
 const char* fwupdate_message()   { return s_msg; }
+const char* fwupdate_debug()     { return s_dbg; }
 const char* fwupdate_installed() { return FW_RELEASE; }

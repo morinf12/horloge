@@ -1022,17 +1022,17 @@ static void hVersion() {
   };
   const char* rstName = (rstReason < sizeof(RST_NAMES)/sizeof(RST_NAMES[0]))
                        ? RST_NAMES[rstReason] : "?";
-  char buf[320];
+  char buf[384];
   snprintf(buf, sizeof(buf),
     "{\"version\":\"%s\",\"release\":\"%s\",\"batt_v\":%.2f,\"batt_pct\":%d,"
     "\"rst\":\"%s\",\"rst_n\":%u,\"heap\":%u,\"heap_max\":%u,"
-    "\"fw_state\":%u,\"fw_msg\":\"%s\"}",
+    "\"fw_state\":%u,\"fw_msg\":\"%s\",\"fw_dbg\":\"%s\"}",
     FW_VERSION, FW_RELEASE,
     battery_voltage(), battery_percent(),
     rstName, (unsigned)rstCount,
     (unsigned)ESP.getFreeHeap(),
     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-    (unsigned)fwupdate_state(), fwupdate_message());
+    (unsigned)fwupdate_state(), fwupdate_message(), fwupdate_debug());
   s_server.send(200, "application/json", buf);
 }
 
