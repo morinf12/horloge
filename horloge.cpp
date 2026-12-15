@@ -75,8 +75,9 @@ void setup() {
   IPAddress ip = (WiFi.getMode() == WIFI_AP) ? WiFi.softAPIP() : WiFi.localIP();
   display_showIP(ip.toString().c_str());
 
-  // First weather fetch right away (unless recovering from a crash)
-  if (s_wxHoldUntil == 0) weather_update();
+  // First weather fetch right away if the temperature is shown
+  // (unless recovering from a crash)
+  if (s_wxHoldUntil == 0 && display_getShowWeather()) weather_update();
 
   delay(5000);
 }
@@ -150,9 +151,20 @@ void loop() {
     lastBatt = now;
     battery_update();
   }
-  // Retry weather every 15s while not yet valid, then every 60s.
-  uint32_t wxInterval = weather_valid() ? 60000 : 15000;
-  if (now >= s_wxHoldUntil && now - lastWeather >= wxInterval) {
+  // Outdoor temperature is only read while it is shown on screen or a web
+  // page is open on the clock. When that starts (DOWN button, menu, web UI
+  // setting, or a page opened), read it right away; then retry every 15s
+  // while not yet valid, else every 2 min.
+  bool wxShown = display_getShowWeather() || webui_clientActive();
+  static bool s_wxWasShown = wxShown;
+  if (wxShown && !s_wxWasShown && now >= s_wxHoldUntil) {
+    lastWeather = now;
+    weather_update(true);   // force a fresh reading
+    if (weather_valid()) display_showTemp(weather_temp());
+  }
+  s_wxWasShown = wxShown;
+  uint32_t wxInterval = weather_valid() ? 120000 : 15000;
+  if (wxShown && now >= s_wxHoldUntil && now - lastWeather >= wxInterval) {
     lastWeather = now;
     weather_update();
     if (weather_valid()) display_showTemp(weather_temp());

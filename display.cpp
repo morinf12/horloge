@@ -311,11 +311,12 @@ bool     display_getShowWeather() { return s_showWeather; }
 void     display_setShowWeather(bool on) {
   if (on == s_showWeather) return;
   s_showWeather = on;
+  // Forget the last drawn value so the next display_showTemp() redraws at
+  // once, even if the temperature hasn't changed while it was hidden.
+  s_lastTemp = -999.0f;
   if (!on) {
-    // Clear temperature area
-    const int16_t tx = LAND_W - 158;
-    const int16_t ty = LAND_H - 50;
-    tft.fillRect(tx, ty, 140, 50, ST77XX_BLACK);
+    // Clear temperature area (same rect as display_showTemp draws in)
+    tft.fillRect(LAND_W - 160, LAND_H - 52, 160, 50, ST77XX_BLACK);
   }
 }
 bool     display_get12h() { return s_h12; }

@@ -123,7 +123,7 @@ static void fetchOpenWeather(uint32_t now) {
   http.end();
 }
 
-void weather_update() {
+void weather_update(bool force) {
   s_lastAttempt = millis();
   // Only fetch if WiFi connected in STA mode and we have config
   if (WiFi.status() != WL_CONNECTED) { s_lastCode = -2; return; }
@@ -132,7 +132,7 @@ void weather_update() {
 
   uint32_t now = millis();
   uint32_t interval = (src == WEATHER_SRC_OWM) ? FETCH_INTERVAL : ESP_FETCH_INTERVAL;
-  if (s_valid && (now - s_lastFetch < interval)) return;
+  if (!force && s_valid && (now - s_lastFetch < interval)) return;
 
   if (src == WEATHER_SRC_ESPHOME) fetchEspHome(now);
   else                            fetchOpenWeather(now);

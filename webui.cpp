@@ -16,6 +16,13 @@
 #include <sys/time.h>
 
 static WebServer s_server(80);
+
+// millis() of the last poll from an open web page (0 = never).
+static uint32_t s_lastPageHit = 0;
+static void markPageHit() { s_lastPageHit = millis(); if (!s_lastPageHit) s_lastPageHit = 1; }
+bool webui_clientActive() {
+  return s_lastPageHit != 0 && (millis() - s_lastPageHit) < 15000;
+}
 static DNSServer s_dns;
 static Preferences s_prefs;
 static bool s_apMode = true;       // true while AP/captive-portal active
@@ -375,14 +382,23 @@ function loadWeather() {
     document.getElementById('wKey').value = d.key||'';
     document.getElementById('wCity').value = d.city||'';
     document.getElementById('espUrl').value = d.espUrl||'';
-    var src = 'Source: ' + (['OpenWeather','Sonde ESPHome'][d.src] || 'OpenWeather');
-    if (d.temp !== null) {
-      document.getElementById('wStatus').textContent = src + ' - Temp: ' + d.temp.toFixed(1) + '\u00b0C - ' + (d.desc||'');
-    } else {
-      document.getElementById('wStatus').textContent = src + ' - pas de lecture (code ' + d.code + ')';
-    }
+    applyWeatherStatus(d);
   }).catch(()=>{});
 }
+function applyWeatherStatus(d) {
+  var src = 'Source: ' + (['OpenWeather','Sonde ESPHome'][d.src] || 'OpenWeather');
+  if (d.temp !== null) {
+    document.getElementById('wStatus').textContent = src + ' - Temp: ' + d.temp.toFixed(1) + '\u00b0C - ' + (d.desc||'');
+  } else {
+    document.getElementById('wStatus').textContent = src + ' - pas de lecture (code ' + d.code + ')';
+  }
+}
+// Refresh only the status line (not the input fields) while the page is open.
+function refreshWeatherStatus() {
+  fetch('/api/weather').then(r=>r.json()).then(applyWeatherStatus).catch(()=>{});
+}
+setTimeout(refreshWeatherStatus, 3000);
+setInterval(refreshWeatherStatus, 30000);
 function saveWeather() {
   const key = document.getElementById('wKey').value.trim();
   const city = document.getElementById('wCity').value.trim();
@@ -1186,6 +1202,7 @@ static String jsonEscape(const String& s);  // forward decl (defined below)
 
 // ---------------- Weather config handler -------------------------------------
 static void hWeather() {
+  if (s_server.method() == HTTP_GET) markPageHit();
   if (s_server.method() == HTTP_POST) {
     String key  = s_server.hasArg("key")  ? s_server.arg("key")  : "";
     String city = s_server.hasArg("city") ? s_server.arg("city") : "";
@@ -1233,6 +1250,7 @@ static void hWeather() {
 
 // ---------------- MQTT config handler ----------------------------------------
 static void hMqtt() {
+  if (s_server.method() == HTTP_GET) markPageHit();
   if (s_server.method() == HTTP_POST) {
     MqttConfig c;
     mqtt_getConfig(c);
@@ -1478,6 +1496,7 @@ static void hDebugPage() {
 }
 
 static void hDebugState() {
+  markPageHit();
   String json;
   menu_getStateJson(json);
   s_server.send(200, "application/json", json);
