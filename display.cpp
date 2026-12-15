@@ -64,6 +64,10 @@ void display_begin() {
   p.end();
 }
 
+#ifndef FW_RELEASE
+#define FW_RELEASE "?"
+#endif
+
 void display_showBoot(const char* hostname) {
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextWrap(false);
@@ -75,6 +79,11 @@ void display_showBoot(const char* hostname) {
   tft.setTextColor(ST77XX_WHITE);
   tft.setCursor(50, 120);
   tft.print(hostname);
+
+  // Installed firmware version (git tag at build time)
+  tft.setTextColor(0x8410);   // grey
+  tft.setCursor(50, 200);
+  tft.print(F(FW_RELEASE));
 }
 
 void display_showIP(const char* ip) {
