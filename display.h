@@ -6,10 +6,6 @@ void display_showBoot(const char* hostname);
 void display_showIP(const char* ip);
 void display_showClock();
 void display_resetClock();
-// Free the clock/seconds off-screen canvases (~68 KB) to make heap room for
-// TLS during a firmware update. display_showClock() re-allocates them on its
-// next full redraw (e.g. after the menu closes).
-void display_releaseBuffers();
 void display_setSchedule(uint16_t dayMin, uint16_t nightMin);
 void display_setColors(uint16_t dayFg, uint16_t nightFg);
 void display_setBacklight(uint8_t dayPct, uint8_t nightPct);

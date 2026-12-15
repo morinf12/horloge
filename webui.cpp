@@ -6,8 +6,6 @@
 #include "battery.h"
 #include "weather.h"
 #include "mqtt.h"
-#include "fwupdate.h"
-#include <esp_heap_caps.h>
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <WebServer.h>
@@ -1022,17 +1020,13 @@ static void hVersion() {
   };
   const char* rstName = (rstReason < sizeof(RST_NAMES)/sizeof(RST_NAMES[0]))
                        ? RST_NAMES[rstReason] : "?";
-  char buf[384];
+  char buf[256];
   snprintf(buf, sizeof(buf),
     "{\"version\":\"%s\",\"release\":\"%s\",\"batt_v\":%.2f,\"batt_pct\":%d,"
-    "\"rst\":\"%s\",\"rst_n\":%u,\"heap\":%u,\"heap_max\":%u,"
-    "\"fw_state\":%u,\"fw_msg\":\"%s\",\"fw_dbg\":\"%s\"}",
+    "\"rst\":\"%s\",\"rst_n\":%u}",
     FW_VERSION, FW_RELEASE,
     battery_voltage(), battery_percent(),
-    rstName, (unsigned)rstCount,
-    (unsigned)ESP.getFreeHeap(),
-    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-    (unsigned)fwupdate_state(), fwupdate_message(), fwupdate_debug());
+    rstName, (unsigned)rstCount);
   s_server.send(200, "application/json", buf);
 }
 
@@ -1557,23 +1551,12 @@ static void hOtaUpload() {
   HTTPUpload& up = s_server.upload();
   if (up.status == UPLOAD_FILE_START) {
     Serial.printf("[OTA] start: %s\n", up.filename.c_str());
-    // A previous upload cut mid-transfer leaves Update running with its byte
-    // count; without this the next begin() fails and writes overflow
-    // ("Not Enough Space") until reboot.
-    if (Update.isRunning()) Update.abort();
-    // Free the clock canvases (~68 KB) for the upload. The whole upload is
-    // handled inside this handleClient() call, so the clock does not redraw
-    // meanwhile; on abort, the next display_showClock() re-allocates them.
-    display_releaseBuffers();
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
   } else if (up.status == UPLOAD_FILE_WRITE) {
     if (Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
   } else if (up.status == UPLOAD_FILE_END) {
     if (Update.end(true)) Serial.printf("[OTA] done: %u bytes\n", up.totalSize);
     else                  Update.printError(Serial);
-  } else if (up.status == UPLOAD_FILE_ABORTED) {
-    Serial.println(F("[OTA] aborted"));
-    Update.abort();
   }
 }
 
