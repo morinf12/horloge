@@ -39,10 +39,10 @@ static bool     s_rebootToInstall = false;   // Installer pressed: reboot first
 // Crash breadcrumb: survives a panic / software reset (not a power cut), so
 // after an install that resets the clock we can see where it died without a
 // serial cable. Shown in the menu message and in /api/version (fw_dbg).
-struct FwCrumb { uint32_t magic; uint8_t stage; uint32_t bytes; uint32_t heap; uint32_t largest; };
+struct FwCrumb { uint32_t magic; uint8_t stage; uint32_t bytes; uint32_t heap; uint32_t largest; uint32_t stackFree; };
 static const uint32_t CRUMB_MAGIC = 0xF1A5C0DE;
 RTC_NOINIT_ATTR static FwCrumb s_crumb;
-static char s_dbg[48] = "";
+static char s_dbg[72] = "";
 
 static void crumb(uint8_t stage, uint32_t bytes = 0) {
   s_crumb.magic   = CRUMB_MAGIC;
@@ -50,7 +50,15 @@ static void crumb(uint8_t stage, uint32_t bytes = 0) {
   s_crumb.bytes   = bytes;
   s_crumb.heap    = ESP.getFreeHeap();
   s_crumb.largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  s_crumb.stackFree = uxTaskGetStackHighWaterMark(nullptr);   // bytes left (min so far)
 }
+
+// Boot-time install: a big task stack reserved at the very start of setup(),
+// before WiFi/web/MQTT fragment the heap. The TLS handshake with the GitHub
+// asset host (RSA-2048 + longer chain) panicked on the 16 KB stack.
+static const uint32_t BOOT_TASK_STACK = 32 * 1024;
+static uint8_t*      s_bootStack = nullptr;
+static StaticTask_t  s_bootTcb;   // must outlive the task (idle task cleanup)
 
 static void setMsg(const char* m) {
   strncpy(s_msg, m, sizeof(s_msg) - 1);
@@ -263,15 +271,26 @@ static bool startTask(bool install) {
   uint32_t freeHeap = ESP.getFreeHeap();
   uint32_t largest  = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   Serial.printf("[FWUPD] heap free=%u largest=%u\n", freeHeap, largest);
-  if (largest < MIN_LARGEST_BLOCK) {
+  // With the boot stack already reserved, only TLS (~17 KB record buffer +
+  // certificates) still needs a large block.
+  if (largest < (s_bootStack ? 24 * 1024 : MIN_LARGEST_BLOCK)) {
     char m[40];
     snprintf(m, sizeof(m), "Memoire: %u ko", (unsigned)(largest / 1024));
     fail(m);
     return false;
   }
   s_busy = true;
-  if (xTaskCreate(fwTask, "fwupd", TASK_STACK, install ? (void*)1 : nullptr,
-                  1, nullptr) != pdPASS) {
+  if (s_bootStack) {
+    // ESP-IDF FreeRTOS: stack depth in bytes.
+    if (xTaskCreateStatic(fwTask, "fwupd", BOOT_TASK_STACK,
+                          install ? (void*)1 : nullptr, 1,
+                          (StackType_t*)s_bootStack, &s_bootTcb) != nullptr)
+      return true;
+  } else if (xTaskCreate(fwTask, "fwupd", TASK_STACK, install ? (void*)1 : nullptr,
+                         1, nullptr) == pdPASS) {
+    return true;
+  }
+  {
     s_busy = false;
     char m[40];
     snprintf(m, sizeof(m), "Tache: memoire %u ko", (unsigned)(largest / 1024));
@@ -328,9 +347,9 @@ static void bootScreen(const char* line1, const char* line2) {
 // Call once early in setup(): report where a previous install died, if it did.
 static void readCrumb() {
   if (s_crumb.magic != CRUMB_MAGIC) return;
-  snprintf(s_dbg, sizeof(s_dbg), "stage=%u bytes=%u heap=%u largest=%u",
+  snprintf(s_dbg, sizeof(s_dbg), "stage=%u bytes=%u heap=%u largest=%u stack=%u",
            s_crumb.stage, (unsigned)s_crumb.bytes, (unsigned)s_crumb.heap,
-           (unsigned)s_crumb.largest);
+           (unsigned)s_crumb.largest, (unsigned)s_crumb.stackFree);
   Serial.printf("[FWUPD] previous install crumb: %s\n", s_dbg);
   if (s_crumb.stage != 90) {
     char m[40];
@@ -339,6 +358,23 @@ static void readCrumb() {
     s_state = FW_ERROR;
   }
   s_crumb.magic = 0;   // report once
+}
+
+void fwupdate_earlyReserve() {
+  Preferences p;
+  if (!p.begin("wifi", true)) return;
+  bool pending = p.isKey("fw_url");
+  p.end();
+  if (!pending) return;
+  s_bootStack = (uint8_t*)heap_caps_malloc(BOOT_TASK_STACK, MALLOC_CAP_8BIT);
+  Serial.printf("[FWUPD] boot stack %s\n", s_bootStack ? "reserved" : "FAILED");
+}
+
+static void releaseBootStack() {
+  if (!s_bootStack) return;
+  delay(500);   // the task has deleted itself; let the idle task clean its TCB
+  heap_caps_free(s_bootStack);
+  s_bootStack = nullptr;
 }
 
 void fwupdate_bootInstall() {
@@ -373,6 +409,7 @@ void fwupdate_bootInstall() {
   setMsg("Telechargement...");
   bootScreen("Connexion...", nullptr);
   if (!startTask(true)) {
+    releaseBootStack();
     bootScreen(s_msg, nullptr);
     delay(3000);
     return;   // s_state = FW_ERROR: the Mise a jour screen shows s_msg
@@ -393,6 +430,7 @@ void fwupdate_bootInstall() {
     delay(500);
     ESP.restart();
   }
+  releaseBootStack();
   bootScreen(s_msg, nullptr);   // failure: show it, then boot normally
   delay(3000);
 }

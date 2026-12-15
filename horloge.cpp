@@ -33,6 +33,8 @@ void setup() {
 
   // Open the deferred-commit NVS cache before any module touches Preferences.
   prefs_begin();
+  // Pending install: reserve its 32 KB task stack while the heap is pristine.
+  fwupdate_earlyReserve();
 
   // Persist the cause of this reset so the web UI can show it after the
   // device reboots without a serial cable attached. This is a one-shot
@@ -85,8 +87,27 @@ void setup() {
   delay(5000);
 }
 
+// Arduino-ESP32 2.0.x auto-reconnect only fires for some disconnect reasons;
+// after others the station stays offline. Kick it every 30 s while down.
+// Only in plain station mode: AP (setup portal) and WiFi OFF are left alone.
+static void wifiWatchdog() {
+  static uint32_t downSince = 0;
+  if (WiFi.getMode() != WIFI_STA || WiFi.status() == WL_CONNECTED) {
+    downSince = 0;
+    return;
+  }
+  uint32_t now = millis();
+  if (downSince == 0) { downSince = now; return; }
+  if (now - downSince >= 30000) {
+    Serial.println(F("[WiFi] down > 30 s, reconnecting"));
+    WiFi.reconnect();
+    downSince = now;   // next try in 30 s
+  }
+}
+
 void loop() {
   webui_loop();
+  wifiWatchdog();
   prefs_loop();
   mqtt_loop();
   fwupdate_loop();
