@@ -7,6 +7,9 @@
 #include <HTTPClient.h>
 #include <Update.h>
 #include <ArduinoJson.h>
+#include <memory>
+#include <Preferences.h>
+#include <new>
 
 #ifndef FW_RELEASE
 #define FW_RELEASE "?"
@@ -17,8 +20,9 @@ static const char* GH_API =
 
 // mbedTLS keeps its record buffers (~16 KB in + 4 KB out) and handshake state
 // on the heap; the stack only needs room for the call chain. 12 KB fits the
-// handshake with margin (high-water mark is logged at task end).
-static const uint32_t TASK_STACK = 12 * 1024;
+// handshake with margin (high-water mark is logged at task end). 16 KB: a
+// PANIC was seen on the 12 KB build during a menu install attempt.
+static const uint32_t TASK_STACK = 16 * 1024;
 // Below this much contiguous heap the TLS session will not fit (~17 KB record
 // buffer + the 12 KB task stack). Measured: ~52 KB with the canvases freed.
 static const uint32_t MIN_LARGEST_BLOCK = 32 * 1024;
@@ -30,6 +34,7 @@ static char     s_latest[24]  = "";
 static char     s_binUrl[256] = "";
 static char     s_msg[40]     = "";
 static uint32_t s_doneAt      = 0;
+static bool     s_rebootToInstall = false;   // Installer pressed: reboot first
 
 static void setMsg(const char* m) {
   strncpy(s_msg, m, sizeof(s_msg) - 1);
@@ -40,6 +45,16 @@ static void fail(const char* m) {
   setMsg(m);
   Serial.printf("[FWUPD] %s\n", m);
   s_state = FW_ERROR;
+}
+
+static void failCode(const char* what, int code) {
+  char m[40];
+  snprintf(m, sizeof(m), "%s %d", what, code);
+  fail(m);
+}
+
+static unsigned lastLargestKb() {
+  return (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024);
 }
 
 // "v1.17.2" -> 1017002 (major*1e6 + minor*1e3 + patch). -1 if unparsable.
@@ -69,7 +84,8 @@ static void doCheck() {
   int code = http.GET();
   if (code != 200) {
     char m[40];
-    snprintf(m, sizeof(m), "GitHub: code %d", code);
+    if (code < 0) snprintf(m, sizeof(m), "GitHub %d (%uko)", code, lastLargestKb());
+    else          snprintf(m, sizeof(m), "GitHub code %d", code);
     http.end();
     fail(m);
     return;
@@ -83,7 +99,7 @@ static void doCheck() {
   DeserializationError err = deserializeJson(doc, http.getStream(),
                                              DeserializationOption::Filter(filter));
   http.end();
-  if (err) { fail("Reponse GitHub illisible"); return; }
+  if (err) { fail("JSON GitHub illisible"); return; }
 
   const char* tag = doc["tag_name"] | "";
   strncpy(s_latest, tag, sizeof(s_latest) - 1);
@@ -106,7 +122,7 @@ static void doCheck() {
 
   if (!s_latest[0])        { fail("Aucune version trouvee"); return; }
   if (!newer)              { setMsg("A jour"); s_state = FW_UP_TO_DATE; return; }
-  if (!s_binUrl[0])        { fail("Pas de .bin dans la version"); return; }
+  if (!s_binUrl[0])        { fail("Pas de .bin"); return; }
   setMsg("Nouvelle version!");
   s_state = FW_AVAILABLE;
 }
@@ -115,34 +131,50 @@ static void doCheck() {
 static void doInstall() {
   // GitHub asset URLs redirect to another host: follow by hand so each hop
   // gets a fresh connection.
+  // A fresh heap-allocated TLS client per hop: the previous session's
+  // mbedTLS buffers are fully released (delete) before the next handshake.
   String url = s_binUrl;
-  WiFiClientSecure client;
-  client.setInsecure();
+  std::unique_ptr<WiFiClientSecure> client;
   HTTPClient http;
   int code = 0;
+  bool redirected = false;
   for (int hop = 0; hop < 5; hop++) {
+    client.reset();   // frees the previous hop's TLS context first
+    Serial.printf("[FWUPD] hop %d heap=%u largest=%u url_len=%u\n", hop,
+                  ESP.getFreeHeap(),
+                  heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                  url.length());
+    client.reset(new (std::nothrow) WiFiClientSecure);
+    if (!client) { failCode("DL mem", lastLargestKb()); return; }
+    client->setInsecure();
     http.useHTTP10(true);
     http.setTimeout(15000);
     http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-    if (!http.begin(client, url)) { fail("URL firmware invalide"); return; }
+    if (!http.begin(*client, url)) { fail("URL firmware invalide"); return; }
     http.setUserAgent("horloge-esp32");
     const char* keys[] = { "Location" };
     http.collectHeaders(keys, 1);
     code = http.GET();
-    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+    Serial.printf("[FWUPD] hop %d code=%d\n", hop, code);
+    redirected = (code == 301 || code == 302 || code == 303 || code == 307 || code == 308);
+    if (redirected) {
       url = http.header("Location");
       http.end();
-      client.stop();
+      client->stop();
       if (!url.length()) { fail("Redirection vide"); return; }
       continue;
     }
     break;
   }
   if (code != 200) {
-    char m[40];
-    snprintf(m, sizeof(m), "Telechargement: code %d", code);
     http.end();
-    fail(m);
+    if (redirected) failCode("DL redir", code);
+    else if (code < 0) {
+      // Negative = connection/TLS failure: show the largest free block too.
+      char m[40];
+      snprintf(m, sizeof(m), "DL code %d (%uko)", code, lastLargestKb());
+      fail(m);
+    } else failCode("DL code", code);
     return;
   }
 
@@ -175,7 +207,7 @@ static void doInstall() {
 
   if (written != len) {
     Update.abort();
-    fail("Telechargement interrompu");
+    fail("DL interrompu");
     return;
   }
   if (!Update.end(true)) {
@@ -235,17 +267,100 @@ void fwupdate_check() {
   startTask(false);
 }
 
+// The heap is too fragmented after the clock has run for a while (largest
+// free block ~32 KB) for two TLS handshakes in a row. So "Installer" only
+// records the request and reboots; fwupdate_bootInstall() then downloads with
+// a clean heap, before the clock canvases and MQTT allocate.
 void fwupdate_install() {
-  if (s_busy || s_state != FW_AVAILABLE) return;
+  if (s_busy || s_state != FW_AVAILABLE || s_rebootToInstall) return;
+  prefs_putString("fw_url", s_binUrl);
+  prefs_putString("fw_tag", s_latest);
+  prefs_flush();
+  s_progress = 0;
+  s_state = FW_DOWNLOADING;
+  setMsg("Redemarrage...");
+  s_doneAt = millis();
+  s_rebootToInstall = true;
+  Serial.printf("[FWUPD] install %s queued, rebooting\n", s_latest);
+}
+
+static void bootScreen(const char* line1, const char* line2) {
+  Adafruit_ST7789& tft = display_getTft();
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setFont(nullptr);
+  tft.setTextSize(2);
+  tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+  tft.setCursor(10, 80);
+  tft.print(F("Mise a jour "));
+  tft.print(s_latest);
+  tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
+  tft.setCursor(10, 120);
+  tft.print(line1);
+  tft.print(F("          "));   // erase the previous, longer text
+  if (line2) {
+    tft.setCursor(10, 150);
+    tft.print(line2);
+  }
+}
+
+void fwupdate_bootInstall() {
+  String url, tag;
+  {
+    Preferences p;
+    if (!p.begin("wifi", true)) return;
+    url = p.getString("fw_url", "");
+    tag = p.getString("fw_tag", "");
+    p.end();
+  }
+  if (!url.length()) return;
+  // Forget the request BEFORE trying anything, so a crash during the
+  // download can never turn into a reboot loop.
+  prefs_remove("fw_url");
+  prefs_remove("fw_tag");
+  prefs_flush();
+
+  strncpy(s_binUrl, url.c_str(), sizeof(s_binUrl) - 1);
+  s_binUrl[sizeof(s_binUrl) - 1] = '\0';
+  strncpy(s_latest, tag.c_str(), sizeof(s_latest) - 1);
+  s_latest[sizeof(s_latest) - 1] = '\0';
+  Serial.printf("[FWUPD] boot install %s\n", s_latest);
+
+  // webui_begin() has already waited for the station link; give it a little
+  // more in case DHCP is slow.
+  for (int i = 0; i < 40 && !wifiReady(); i++) delay(500);
+
   s_progress = 0;
   s_state = FW_DOWNLOADING;
   setMsg("Telechargement...");
-  startTask(true);
+  bootScreen("Connexion...", nullptr);
+  if (!startTask(true)) {
+    bootScreen(s_msg, nullptr);
+    delay(3000);
+    return;   // s_state = FW_ERROR: the Mise a jour screen shows s_msg
+  }
+  int lastPct = -1;
+  while (s_busy) {
+    if (s_progress != lastPct) {
+      lastPct = s_progress;
+      char b[16];
+      snprintf(b, sizeof(b), "%u %%", (unsigned)lastPct);
+      bootScreen(lastPct ? "Telechargement" : "Connexion...", b);
+    }
+    delay(250);
+  }
+  if (s_state == FW_DONE) {
+    bootScreen("Redemarrage...", nullptr);
+    prefs_flush();
+    delay(500);
+    ESP.restart();
+  }
+  bootScreen(s_msg, nullptr);   // failure: show it, then boot normally
+  delay(3000);
 }
 
 void fwupdate_loop() {
   // Reboot from the loop task, not the worker, so the NVS flush is not racing.
-  if (s_state == FW_DONE && millis() - s_doneAt > 2000) {
+  if ((s_state == FW_DONE || s_rebootToInstall) && millis() - s_doneAt > 1500) {
     prefs_flush();
     delay(100);
     ESP.restart();

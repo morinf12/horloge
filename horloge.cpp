@@ -70,6 +70,9 @@ void setup() {
   weather_begin();
 
   webui_begin();
+  // Pending "Installer" from the menu: download + flash now, while the heap
+  // is still clean (no clock canvases, no MQTT). Reboots on success.
+  fwupdate_bootInstall();
   mqtt_begin();
 
   // Show IP address on boot screen

@@ -16,7 +16,8 @@ enum FwState : uint8_t {
 };
 
 void        fwupdate_check();     // start a check (no-op while busy)
-void        fwupdate_install();   // download + flash (only when FW_AVAILABLE)
+void        fwupdate_install();   // queue install + reboot (only when FW_AVAILABLE)
+void        fwupdate_bootInstall(); // call in setup() after WiFi, before MQTT
 void        fwupdate_loop();      // call from loop(): reboots after FW_DONE
 FwState     fwupdate_state();
 uint8_t     fwupdate_progress();  // 0..100 while downloading
