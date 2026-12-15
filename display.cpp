@@ -370,6 +370,12 @@ void display_sleep(bool on) {
 
 Adafruit_ST7789& display_getTft() { return tft; }
 
+void display_releaseBuffers() {
+  if (s_clockCanvas) { delete s_clockCanvas; s_clockCanvas = nullptr; }
+  if (s_secCanvas)   { delete s_secCanvas;   s_secCanvas   = nullptr; }
+  s_clockInited = false;   // next display_showClock() re-allocates
+}
+
 void display_resetClock() {
   s_clockInited = false;
   s_lastNight = -1;

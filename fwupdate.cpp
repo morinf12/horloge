@@ -1,5 +1,7 @@
 #include "fwupdate.h"
 #include "prefs_cache.h"
+#include "display.h"
+#include <esp_heap_caps.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -13,8 +15,13 @@
 static const char* GH_API =
   "https://api.github.com/repos/morinf12/horloge/releases/latest";
 
-// TLS (mbedTLS handshake) + HTTPClient + JSON need far more than 8 KB.
-static const uint32_t TASK_STACK = 20 * 1024;
+// mbedTLS keeps its record buffers (~16 KB in + 4 KB out) and handshake state
+// on the heap; the stack only needs room for the call chain. 12 KB fits the
+// handshake with margin (high-water mark is logged at task end).
+static const uint32_t TASK_STACK = 12 * 1024;
+// Below this much contiguous heap the TLS session will not fit (~17 KB record
+// buffer + the 12 KB task stack). Measured: ~52 KB with the canvases freed.
+static const uint32_t MIN_LARGEST_BLOCK = 32 * 1024;
 
 static volatile FwState s_state    = FW_IDLE;
 static volatile uint8_t s_progress = 0;
@@ -195,11 +202,26 @@ static void fwTask(void* arg) {
 static bool startTask(bool install) {
   if (s_busy) return false;
   if (!wifiReady()) { fail("WiFi non connecte"); return false; }
+  // The clock canvases (~68 KB) are only needed outside the menu, and the
+  // menu redraws the whole screen anyway: hand that memory to TLS. The clock
+  // re-allocates them when the menu closes (display_resetClock).
+  display_releaseBuffers();
+  uint32_t freeHeap = ESP.getFreeHeap();
+  uint32_t largest  = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  Serial.printf("[FWUPD] heap free=%u largest=%u\n", freeHeap, largest);
+  if (largest < MIN_LARGEST_BLOCK) {
+    char m[40];
+    snprintf(m, sizeof(m), "Memoire: %u ko", (unsigned)(largest / 1024));
+    fail(m);
+    return false;
+  }
   s_busy = true;
   if (xTaskCreate(fwTask, "fwupd", TASK_STACK, install ? (void*)1 : nullptr,
                   1, nullptr) != pdPASS) {
     s_busy = false;
-    fail("Memoire insuffisante");
+    char m[40];
+    snprintf(m, sizeof(m), "Tache: memoire %u ko", (unsigned)(largest / 1024));
+    fail(m);
     return false;
   }
   return true;
