@@ -414,6 +414,14 @@ static void adjustValue(int8_t dir) {
       WiFi.mode(WIFI_AP);
       WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS, WIFI_AP_CHAN);
     } else if (s_subCur == SW_REBOOT) {
+      // Visual feedback before the reset.
+      Adafruit_ST7789& tft = display_getTft();
+      tft.fillScreen(ST77XX_BLACK);
+      tft.setFont(nullptr);
+      tft.setTextSize(2);
+      tft.setTextColor(ST77XX_WHITE);
+      tft.setCursor(MENU_X, MENU_Y);
+      tft.print(F("Redemarrage..."));
       prefs_flush();
       delay(200);
       ESP.restart();
@@ -482,7 +490,7 @@ void menu_handleButton(Button btn) {
             break;
           }
           // WiFi action items trigger immediately
-          if (s_mainCur == MAIN_WIFI && (s_subCur == SW_ACTIVER || s_subCur == SW_RESTART_AP)) {
+          if (s_mainCur == MAIN_WIFI && (s_subCur == SW_ACTIVER || s_subCur == SW_RESTART_AP || s_subCur == SW_REBOOT)) {
             adjustValue(+1);
             break;
           }
@@ -638,6 +646,7 @@ static void getItemValue(uint8_t idx, bool editing, char* buf) {
         strcpy(buf, (WiFi.getMode() != WIFI_OFF) ? "OUI" : "NON");
         return;
       case SW_RESTART_AP:
+      case SW_REBOOT:
         strcpy(buf, "[Executer]");
         return;
     }
