@@ -242,27 +242,42 @@ static void doInstall() {
   WiFiClient* stream = http.getStreamPtr();
   static uint8_t buf[2048];
   int written = 0;
+  int tlsErr = 0;        // mbedTLS error that ended the stream, if any
+  bool writeErr = false;
   uint32_t lastData = millis();
+  // No connected(): on WiFiClientSecure it does a 0-byte read that can tear
+  // the session down. available() < 0 is the real TLS error (the client has
+  // already stopped itself); otherwise wait up to 20 s for more data.
   while (written < len) {
-    size_t avail = stream->available();
-    if (avail) {
-      size_t n = stream->readBytes(buf, avail > sizeof(buf) ? sizeof(buf) : avail);
-      if (n && Update.write(buf, n) != n) break;
-      written += n;
-      s_progress = (uint8_t)((uint64_t)written * 100 / len);
-      lastData = millis();
-      crumb(81, written);                   // writing
+    int avail = stream->available();
+    if (avail < 0) { tlsErr = avail; break; }
+    if (avail > 0) {
+      int n = stream->read(buf, avail > (int)sizeof(buf) ? sizeof(buf) : avail);
+      if (n < 0) { tlsErr = n; break; }
+      if (n > 0) {
+        if (Update.write(buf, n) != (size_t)n) { writeErr = true; break; }
+        written += n;
+        s_progress = (uint8_t)((uint64_t)written * 100 / len);
+        lastData = millis();
+        crumb(81, written);                 // writing
+      }
       vTaskDelay(1);   // let the idle task run (task watchdog) on this single core
     } else {
-      if (!stream->connected() || millis() - lastData > 20000) break;
+      if (millis() - lastData > 20000) break;
       vTaskDelay(pdMS_TO_TICKS(5));
     }
   }
   http.end();
+  client->stop();
 
   if (written != len) {
     Update.abort();
-    fail("DL interrompu");
+    char m[40];
+    if (writeErr)    snprintf(m, sizeof(m), "Flash: erreur %u", (unsigned)Update.getError());
+    else if (tlsErr) snprintf(m, sizeof(m), "TLS -0x%04X @%dk", (unsigned)(-tlsErr), written / 1024);
+    else             snprintf(m, sizeof(m), "DL arret @%dk", written / 1024);
+    Serial.printf("[FWUPD] download stopped: %s (written %d/%d)\n", m, written, len);
+    fail(m);
     return;
   }
   if (!Update.end(true)) {
@@ -282,6 +297,10 @@ static void fwTask(void* arg) {
   int mode = (int)(intptr_t)arg;
   Serial.printf("[FWUPD] task start (mode %d), heap=%u\n", mode, ESP.getFreeHeap());
   if (mode == 1) doInstall(); else if (mode == 2) doResolve(); else doCheck();
+  // Install ended without flashing: mark it, so a later crash is not blamed on
+  // the last download step (the serial log showed "DL interrompu", task end,
+  // then a PANIC with the crumb still at 81).
+  if (mode == 1 && s_state != FW_DONE) crumb(99, s_crumb.bytes);
   Serial.printf("[FWUPD] task end, stack left=%u\n", uxTaskGetStackHighWaterMark(nullptr));
   s_busy = false;
   vTaskDelete(nullptr);
@@ -373,7 +392,10 @@ static void readCrumb() {
            s_crumb.stage, (unsigned)s_crumb.bytes, (unsigned)s_crumb.heap,
            (unsigned)s_crumb.largest, (unsigned)s_crumb.stackFree);
   Serial.printf("[FWUPD] previous install crumb: %s\n", s_dbg);
-  if (s_crumb.stage != 90) {
+  esp_reset_reason_t r = esp_reset_reason();
+  bool crashed = (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT ||
+                  r == ESP_RST_TASK_WDT || r == ESP_RST_WDT);
+  if (s_crumb.stage != 90 && crashed) {
     char m[40];
     snprintf(m, sizeof(m), "Plante etape %u", s_crumb.stage);
     setMsg(m);
@@ -431,8 +453,10 @@ void fwupdate_bootInstall() {
   bootScreen("Connexion...", nullptr);
   if (!startTask(1)) {
     releaseBootStack();
+    crumb(98, s_crumb.bytes);
     bootScreen(s_msg, nullptr);
     delay(3000);
+    crumb(97, s_crumb.bytes);
     return;   // s_state = FW_ERROR: the Mise a jour screen shows s_msg
   }
   int lastPct = -1;
@@ -452,8 +476,10 @@ void fwupdate_bootInstall() {
     ESP.restart();
   }
   releaseBootStack();
+  crumb(98, s_crumb.bytes);       // boot stack freed
   bootScreen(s_msg, nullptr);   // failure: show it, then boot normally
   delay(3000);
+  crumb(97, s_crumb.bytes);       // error shown, normal boot continues
 }
 
 void fwupdate_loop() {
