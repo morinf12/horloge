@@ -17,6 +17,14 @@
 #include <WiFi.h>
 #include <Preferences.h>
 
+// HTTPClient + JSON + web server need more than the default 8 KB loop-task
+// stack; an overflow there panics and boot-loops the clock.
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
+// After a crash, hold off weather fetches for a while so the web UI / OTA
+// stays reachable even if a fetch is what keeps crashing the device.
+static uint32_t s_wxHoldUntil = 0;
+
 void setup() {
   Serial.begin(115200);
   delay(100);
@@ -38,6 +46,10 @@ void setup() {
     prefs_putUShort("rst_cnt", n + 1);
     prefs_flush();
     Serial.printf("[Horloge] reset reason=%d count=%u\n", (int)r, n + 1);
+    if (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT ||
+        r == ESP_RST_WDT) {
+      s_wxHoldUntil = 120000;   // 2 min after boot
+    }
   }
 
   display_begin();
@@ -63,8 +75,8 @@ void setup() {
   IPAddress ip = (WiFi.getMode() == WIFI_AP) ? WiFi.softAPIP() : WiFi.localIP();
   display_showIP(ip.toString().c_str());
 
-  // First weather fetch right away
-  weather_update();
+  // First weather fetch right away (unless recovering from a crash)
+  if (s_wxHoldUntil == 0) weather_update();
 
   delay(5000);
 }
@@ -140,7 +152,7 @@ void loop() {
   }
   // Retry weather every 15s while not yet valid, then every 60s.
   uint32_t wxInterval = weather_valid() ? 60000 : 15000;
-  if (now - lastWeather >= wxInterval) {
+  if (now >= s_wxHoldUntil && now - lastWeather >= wxInterval) {
     lastWeather = now;
     weather_update();
     if (weather_valid()) display_showTemp(weather_temp());

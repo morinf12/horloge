@@ -160,6 +160,11 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(
 
   <section class="card">
     <h2>M&#233;t&#233;o</h2>
+    <p style="font-size:13px;color:#9fb3d1;margin:4px 0 8px">Priorit&#233;&nbsp;: sonde ESPHome (si l&#39;URL est remplie), sinon OpenWeather.</p>
+    <div class="row">
+      <label>URL sonde ESPHome</label>
+      <input id="espUrl" type="text" placeholder="http://10.0.1.40/sensor/t" autocomplete="off">
+    </div>
     <div class="row">
       <label>Cl&#233; API OpenWeather</label>
       <input id="wKey" type="text" placeholder="votre cl&#233; API" autocomplete="off">
@@ -369,8 +374,12 @@ function loadWeather() {
   fetch('/api/weather').then(r=>r.json()).then(d=>{
     document.getElementById('wKey').value = d.key||'';
     document.getElementById('wCity').value = d.city||'';
+    document.getElementById('espUrl').value = d.espUrl||'';
+    var src = 'Source: ' + (['OpenWeather','Sonde ESPHome'][d.src] || 'OpenWeather');
     if (d.temp !== null) {
-      document.getElementById('wStatus').textContent = 'Temp: ' + d.temp.toFixed(1) + '\u00b0C - ' + (d.desc||'');
+      document.getElementById('wStatus').textContent = src + ' - Temp: ' + d.temp.toFixed(1) + '\u00b0C - ' + (d.desc||'');
+    } else {
+      document.getElementById('wStatus').textContent = src + ' - pas de lecture (code ' + d.code + ')';
     }
   }).catch(()=>{});
 }
@@ -380,8 +389,10 @@ function saveWeather() {
   const fd = new URLSearchParams();
   fd.append('key', key);
   fd.append('city', city);
+  fd.append('espUrl', document.getElementById('espUrl').value.trim());
   fetch('/api/weather', { method:'POST', body: fd }).then(()=>{
     alert('Enregistr\u00e9\u00a0!');
+    loadWeather();
   });
 }
 loadWeather();
@@ -1171,6 +1182,8 @@ static void hDisplay() {
   s_server.send(200, "application/json", j);
 }
 
+static String jsonEscape(const String& s);  // forward decl (defined below)
+
 // ---------------- Weather config handler -------------------------------------
 static void hWeather() {
   if (s_server.method() == HTTP_POST) {
@@ -1179,15 +1192,35 @@ static void hWeather() {
     key.trim(); city.trim();
     prefs_putString("w_key", key.c_str());
     prefs_putString("w_city", city.c_str());
+    if (s_server.hasArg("espUrl")) {
+      String espUrl = s_server.arg("espUrl");
+      espUrl.trim();
+      prefs_putString("esp_url", espUrl.c_str());
+    }
     // Reload weather module config
+    // The fetch itself happens in loop(): doing it inside the HTTP handler
+    // was too heavy and could crash the device.
     weather_begin();
     s_server.send(200, "application/json", "{\"ok\":true}");
     return;
   }
-  // GET: return current config + last reading
-  String key  = s_prefs.getString("w_key", "");
-  String city = s_prefs.getString("w_city", "");
-  String j = "{\"key\":\"" + key + "\",\"city\":\"" + city + "\"";
+  // GET: return current config + last reading.
+  // Short-lived handle, same reason as in hVersion().
+  String key, city, espUrl;
+  {
+    Preferences p;
+    if (p.begin("wifi", true)) {
+      key      = p.getString("w_key", "");
+      city     = p.getString("w_city", "");
+      espUrl   = p.getString("esp_url", "");
+      p.end();
+    }
+  }
+  String j = "{\"key\":\"" + jsonEscape(key) + "\",\"city\":\"" + jsonEscape(city) + "\"";
+  j += ",\"espUrl\":\"" + jsonEscape(espUrl) + "\"";
+  int src = weather_source();
+  j += ",\"src\":" + String(src);
+  j += ",\"code\":" + String(weather_lastCode());
   if (weather_valid()) {
     j += ",\"temp\":" + String(weather_temp(), 1);
     j += ",\"desc\":\"" + String(weather_desc()) + "\"";
@@ -1199,7 +1232,6 @@ static void hWeather() {
 }
 
 // ---------------- MQTT config handler ----------------------------------------
-static String jsonEscape(const String& s);  // forward decl (defined below)
 static void hMqtt() {
   if (s_server.method() == HTTP_POST) {
     MqttConfig c;
