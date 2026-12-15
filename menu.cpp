@@ -6,6 +6,7 @@
 #include <Adafruit_ST7789.h>
 #include <WiFi.h>
 #include "webui.h"
+#include "fwupdate.h"
 
 // ---- Layout constants --------------------------------------------------------
 static const int16_t MENU_X  = 10;
@@ -22,6 +23,7 @@ enum MainItem : uint8_t {
   MAIN_NUIT,
   MAIN_AFFICHAGE,
   MAIN_WIFI,
+  MAIN_MAJ,
   MAIN_COUNT
 };
 
@@ -29,7 +31,8 @@ static const char* s_mainLabels[] = {
   "Parametres jour",
   "Parametres nuit",
   "Affichage",
-  "WiFi"
+  "WiFi",
+  "Mise a jour"
 };
 
 // Sub-menu: Jour
@@ -80,6 +83,17 @@ enum SubWifi : uint8_t {
   SW_COUNT
 };
 static const char* s_wifiLabels[] = { "Status", "Adresse IP", "SSID", "Nom d'hote", "WiFi actif", "Redemarrer AP", "Redemarrer" };
+
+// Sub-menu: Mise a jour (firmware from the latest GitHub release)
+enum SubMaj : uint8_t {
+  SU_INSTALLED = 0,
+  SU_LATEST,
+  SU_STATUS,
+  SU_CHECK,
+  SU_INSTALL,
+  SU_COUNT
+};
+static const char* s_majLabels[] = { "Version installee", "Version disponible", "Etat", "Verifier", "Installer" };
 
 // ---- Menu state --------------------------------------------------------------
 static bool     s_active   = false;
@@ -204,6 +218,7 @@ static uint8_t subCount() {
     case MAIN_NUIT:      return SN_COUNT;
     case MAIN_AFFICHAGE: return SA_COUNT;
     case MAIN_WIFI:      return SW_COUNT;
+    case MAIN_MAJ:       return SU_COUNT;
     default:             return 0;
   }
 }
@@ -214,6 +229,7 @@ static const char** subLabels() {
     case MAIN_NUIT:      return s_nuitLabels;
     case MAIN_AFFICHAGE: return s_affLabels;
     case MAIN_WIFI:      return s_wifiLabels;
+    case MAIN_MAJ:       return s_majLabels;
     default:             return nullptr;
   }
 }
@@ -426,6 +442,9 @@ static void adjustValue(int8_t dir) {
       delay(200);
       ESP.restart();
     }
+  } else if (s_mainCur == MAIN_MAJ) {
+    if (s_subCur == SU_CHECK)        fwupdate_check();
+    else if (s_subCur == SU_INSTALL) fwupdate_install();
   }
   s_dirty = true;
 }
@@ -463,6 +482,8 @@ void menu_handleButton(Button btn) {
         s_subCur = 0;
         s_editing = false;
         s_dirty = true;
+        // Entering the update screen: check GitHub once automatically.
+        if (s_mainCur == MAIN_MAJ && fwupdate_state() == FW_IDLE) fwupdate_check();
         break;
       default: break;
     }
@@ -487,6 +508,11 @@ void menu_handleButton(Button btn) {
         case BTN_RIGHT:
           // WiFi info items are read-only
           if (s_mainCur == MAIN_WIFI && (s_subCur == SW_STATUS || s_subCur == SW_IP || s_subCur == SW_SSID || s_subCur == SW_HOSTNAME)) {
+            break;
+          }
+          // Update screen: info rows are read-only, actions run directly
+          if (s_mainCur == MAIN_MAJ) {
+            if (s_subCur == SU_CHECK || s_subCur == SU_INSTALL) adjustValue(+1);
             break;
           }
           // WiFi action items trigger immediately
@@ -650,6 +676,30 @@ static void getItemValue(uint8_t idx, bool editing, char* buf) {
         strcpy(buf, "[Executer]");
         return;
     }
+  } else if (s_mainCur == MAIN_MAJ) {
+    FwState st = fwupdate_state();
+    switch (idx) {
+      case SU_INSTALLED:
+        strncpy(buf, fwupdate_installed(), 20);
+        buf[20] = '\0';
+        return;
+      case SU_LATEST:
+        if (st == FW_CHECKING)          strcpy(buf, "...");
+        else if (fwupdate_latest()[0])  { strncpy(buf, fwupdate_latest(), 20); buf[20] = '\0'; }
+        else                            strcpy(buf, "---");
+        return;
+      case SU_STATUS:
+        if (st == FW_DOWNLOADING) sprintf(buf, "Telechargement %u%%", fwupdate_progress());
+        else { strncpy(buf, fwupdate_message(), 21); buf[21] = '\0'; }
+        if (!buf[0]) strcpy(buf, "---");
+        return;
+      case SU_CHECK:
+        strcpy(buf, (st == FW_CHECKING || st == FW_DOWNLOADING || st == FW_DONE) ? "---" : "[Executer]");
+        return;
+      case SU_INSTALL:
+        strcpy(buf, (st == FW_AVAILABLE) ? "[Executer]" : "---");
+        return;
+    }
   }
   buf[0] = '\0';
 }
@@ -665,6 +715,17 @@ void menu_draw() {
     if (curSt != s_prevWlStatus || curMd != s_prevWlMode) {
       s_prevWlStatus = curSt;
       s_prevWlMode   = curMd;
+      s_dirty = true;
+    }
+  }
+
+  // Update screen: redraw when the background check/download progresses
+  if (s_active && s_level == 1 && s_mainCur == MAIN_MAJ) {
+    static uint8_t s_prevFwState = 0xFF, s_prevFwPct = 0xFF;
+    uint8_t st = fwupdate_state(), pct = fwupdate_progress() / 5;
+    if (st != s_prevFwState || pct != s_prevFwPct) {
+      s_prevFwState = st;
+      s_prevFwPct   = pct;
       s_dirty = true;
     }
   }

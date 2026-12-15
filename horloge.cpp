@@ -14,6 +14,7 @@
 #include "weather.h"
 #include "prefs_cache.h"
 #include "mqtt.h"
+#include "fwupdate.h"
 #include <WiFi.h>
 #include <Preferences.h>
 
@@ -85,6 +86,7 @@ void loop() {
   webui_loop();
   prefs_loop();
   mqtt_loop();
+  fwupdate_loop();
 
   Button btn = buttons_poll();
   if (btn != BTN_NONE) {
